@@ -1,178 +1,160 @@
 #!/usr/bin/env sh
 set -eu
 
-# DEVIATION: plan said 'docker compose exec api' to reset DATA_FILE=/data/test.json;
-#   compose service is named 'app' (not 'api'), DATA_FILE is /tmp/codevalid-data/app.json
-#   inside the app container with no volume mount, and seed-test has no docker CLI.
-#   Using unique CASE_SUFFIX for full isolation instead of a file reset.
-#   Cleanup uses DELETE /api/tasks/:id (available in callgraph) rather than file reset.
+# DEVIATION: plan says reset DATA_FILE via 'docker compose exec api'; service is named
+# 'app' (not 'api') in docker-compose.yml, and the seed-test container has no docker
+# socket access under DinD/Kubernetes — no shared volume exists between app and seed-test.
+# Using a unique CASE_SUFFIX email per run for test isolation instead of a full DB reset.
+# Cleanup uses DELETE /api/tasks/:id (available in routes) rather than file reset.
 
 BASE_URL="${BASE_URL:-http://app:6713}"
 CASE_SUFFIX="$(date +%s%N 2>/dev/null || date +%s)"
-EMAIL="happy-create-${CASE_SUFFIX}@test.local"
-TASK_TITLE="Test Task Happy Path ${CASE_SUFFIX}"
+TEST_EMAIL="happy-create-${CASE_SUFFIX}@test.local"
+TEST_NAME="Happy User"
+TEST_PASSWORD="Password123!"
+TASK_TITLE="Test Task Happy Path"
+TASK_DESCRIPTION="Some notes"
 
 # ---------------------------------------------------------------------------
-# Given — register a fresh user so we have an authenticated session
+# Given — register a test user and capture auth cookie + user id
 # ---------------------------------------------------------------------------
-echo "STEP: Given — register test user ${EMAIL}"
+echo "STEP: Given — register test user ${TEST_EMAIL}"
 
-REGISTER_BODY="$(printf '{"email":"%s","name":"Happy User","password":"Password123!"}' "$EMAIL")"
-echo "REQUEST_HEADERS: POST ${BASE_URL}/api/auth/register  Content-Type: application/json"
+REGISTER_BODY="$(printf '{"email":"%s","name":"%s","password":"%s"}' \
+  "$TEST_EMAIL" "$TEST_NAME" "$TEST_PASSWORD")"
+
 echo "REQUEST_BODY: ${REGISTER_BODY}"
 
-REGISTER_RESPONSE="$(curl -si \
+REGISTER_RESPONSE="$(curl -s -D - \
   -X POST "${BASE_URL}/api/auth/register" \
   -H 'Content-Type: application/json' \
   -d "$REGISTER_BODY")"
 
-echo "RESPONSE (register):"
-echo "${REGISTER_RESPONSE}"
+echo "REGISTER_RESPONSE: ${REGISTER_RESPONSE}"
 
-REGISTER_CODE="$(printf '%s' "$REGISTER_RESPONSE" | grep -m1 '^HTTP/' | awk '{print $2}')"
-echo "RESPONSE_STATUS: ${REGISTER_CODE}"
+# Split headers from body (headers end at first blank line)
+REGISTER_HEADERS="$(printf '%s' "$REGISTER_RESPONSE" | awk 'BEGIN{RS="\r\n"} /^$/{found=1; next} !found{print}')"
+REGISTER_HTTP_BODY="$(printf '%s' "$REGISTER_RESPONSE" | awk 'BEGIN{RS="\r\n"} found{print} /^$/{found=1}')"
 
-[ "$REGISTER_CODE" = "201" ] || { echo "ASSERTION_FAILED: expected HTTP 201 for register, got ${REGISTER_CODE}"; exit 1; }
+echo "RESPONSE_HEADERS: ${REGISTER_HEADERS}"
+echo "RESPONSE_BODY: ${REGISTER_HTTP_BODY}"
 
-# Extract Set-Cookie header value for pulse_token
-TOKEN="$(printf '%s' "$REGISTER_RESPONSE" | grep -i '^Set-Cookie:' | grep 'pulse_token=' | head -1 | sed 's/.*pulse_token=\([^;]*\).*/\1/')"
+REGISTER_CODE="$(printf '%s' "$REGISTER_HEADERS" | head -1 | awk '{print $2}')"
+echo "REGISTER HTTP status: ${REGISTER_CODE}"
+
+[ "$REGISTER_CODE" = "201" ] || { echo "ASSERTION_FAILED: register expected HTTP 201 got ${REGISTER_CODE}"; exit 1; }
+
+# Extract pulse_token cookie from Set-Cookie header
+TOKEN="$(printf '%s' "$REGISTER_HEADERS" | grep -i 'set-cookie:' | grep 'pulse_token' | sed 's/.*pulse_token=//;s/;.*//' | tr -d '\r\n')"
 [ -n "$TOKEN" ] || { echo "ASSERTION_FAILED: pulse_token cookie not found in register response"; exit 1; }
-echo "STEP: Given — captured pulse_token cookie"
+echo "TOKEN captured: ${TOKEN}"
 
 # Extract user id from register response body
-REGISTER_BODY_JSON="$(printf '%s' "$REGISTER_RESPONSE" | awk 'BEGIN{body=0} /^\r?$/{body=1; next} body{print}')"
-echo "RESPONSE_BODY (register): ${REGISTER_BODY_JSON}"
-USER_ID="$(printf '%s' "$REGISTER_BODY_JSON" | jq -r '.user.id // empty')"
+USER_ID="$(printf '%s' "$REGISTER_HTTP_BODY" | jq -r '.user.id // empty')"
 [ -n "$USER_ID" ] || { echo "ASSERTION_FAILED: user.id not found in register response body"; exit 1; }
-echo "STEP: Given — captured user.id=${USER_ID}"
+echo "USER_ID: ${USER_ID}"
 
 # ---------------------------------------------------------------------------
 # When — POST /api/tasks to create a new task
 # ---------------------------------------------------------------------------
-echo "STEP: When — POST ${BASE_URL}/api/tasks"
+echo "STEP: When — POST /api/tasks with title '${TASK_TITLE}'"
 
-CREATE_BODY="$(printf '{"title":"%s","description":"Some notes"}' "$TASK_TITLE")"
-echo "REQUEST_HEADERS: POST ${BASE_URL}/api/tasks  Cookie: pulse_token=<TOKEN>  Content-Type: application/json"
-echo "REQUEST_BODY: ${CREATE_BODY}"
+TASK_BODY="$(printf '{"title":"%s","description":"%s"}' "$TASK_TITLE" "$TASK_DESCRIPTION")"
+echo "REQUEST_BODY: ${TASK_BODY}"
+echo "REQUEST_HEADERS: Cookie: pulse_token=${TOKEN}"
 
-CREATE_RESPONSE="$(curl -si \
+CREATE_RESPONSE="$(curl -s -D - \
   -X POST "${BASE_URL}/api/tasks" \
   -H 'Content-Type: application/json' \
   -H "Cookie: pulse_token=${TOKEN}" \
-  -d "$CREATE_BODY")"
+  -d "$TASK_BODY")"
 
-echo "RESPONSE (create task):"
-echo "${CREATE_RESPONSE}"
+echo "CREATE_RESPONSE: ${CREATE_RESPONSE}"
 
-CREATE_CODE="$(printf '%s' "$CREATE_RESPONSE" | grep -m1 '^HTTP/' | awk '{print $2}')"
-echo "RESPONSE_STATUS: ${CREATE_CODE}"
+CREATE_HEADERS="$(printf '%s' "$CREATE_RESPONSE" | awk 'BEGIN{RS="\r\n"} /^$/{found=1; next} !found{print}')"
+CREATE_HTTP_BODY="$(printf '%s' "$CREATE_RESPONSE" | awk 'BEGIN{RS="\r\n"} found{print} /^$/{found=1}')"
+
+echo "RESPONSE_HEADERS: ${CREATE_HEADERS}"
+echo "RESPONSE_BODY: ${CREATE_HTTP_BODY}"
+
+CREATE_CODE="$(printf '%s' "$CREATE_HEADERS" | head -1 | awk '{print $2}')"
+echo "CREATE HTTP status: ${CREATE_CODE}"
 
 # ---------------------------------------------------------------------------
-# Then — assert HTTP 201 and all required fields on the returned task
+# Then — assert HTTP 201 and all task fields
 # ---------------------------------------------------------------------------
 echo "STEP: Then — assert HTTP 201 and task fields"
 
-[ "$CREATE_CODE" = "201" ] || { echo "ASSERTION_FAILED: expected HTTP 201 for create task, got ${CREATE_CODE}"; exit 1; }
+[ "$CREATE_CODE" = "201" ] || { echo "ASSERTION_FAILED: expected HTTP 201 got ${CREATE_CODE}; body: ${CREATE_HTTP_BODY}"; exit 1; }
 
-CREATE_BODY_JSON="$(printf '%s' "$CREATE_RESPONSE" | awk 'BEGIN{body=0} /^\r?$/{body=1; next} body{print}')"
-echo "RESPONSE_BODY (create task): ${CREATE_BODY_JSON}"
+TASK_ID="$(printf '%s' "$CREATE_HTTP_BODY" | jq -r '.task.id // empty')"
+[ -n "$TASK_ID" ] || { echo "ASSERTION_FAILED: task.id is empty or missing"; exit 1; }
+echo "TASK_ID: ${TASK_ID}"
 
-# Assert task.id is a non-empty string
-TASK_ID="$(printf '%s' "$CREATE_BODY_JSON" | jq -r '.task.id // empty')"
-[ -n "$TASK_ID" ] || { echo "ASSERTION_FAILED: task.id is missing or empty in create response"; exit 1; }
-echo "STEP: Then — task.id=${TASK_ID} (OK)"
+GOT_TITLE="$(printf '%s' "$CREATE_HTTP_BODY" | jq -r '.task.title // empty')"
+[ "$GOT_TITLE" = "$TASK_TITLE" ] || { echo "ASSERTION_FAILED: task.title expected '${TASK_TITLE}' got '${GOT_TITLE}'"; exit 1; }
 
-# Assert task.title
-ACTUAL_TITLE="$(printf '%s' "$CREATE_BODY_JSON" | jq -r '.task.title // empty')"
-[ "$ACTUAL_TITLE" = "$TASK_TITLE" ] || { echo "ASSERTION_FAILED: task.title expected '${TASK_TITLE}' got '${ACTUAL_TITLE}'"; exit 1; }
-echo "STEP: Then — task.title matches (OK)"
+GOT_DESC="$(printf '%s' "$CREATE_HTTP_BODY" | jq -r '.task.description // empty')"
+[ "$GOT_DESC" = "$TASK_DESCRIPTION" ] || { echo "ASSERTION_FAILED: task.description expected '${TASK_DESCRIPTION}' got '${GOT_DESC}'"; exit 1; }
 
-# Assert task.description
-ACTUAL_DESC="$(printf '%s' "$CREATE_BODY_JSON" | jq -r '.task.description // empty')"
-[ "$ACTUAL_DESC" = "Some notes" ] || { echo "ASSERTION_FAILED: task.description expected 'Some notes' got '${ACTUAL_DESC}'"; exit 1; }
-echo "STEP: Then — task.description=Some notes (OK)"
+GOT_STATUS="$(printf '%s' "$CREATE_HTTP_BODY" | jq -r '.task.status // empty')"
+[ "$GOT_STATUS" = "todo" ] || { echo "ASSERTION_FAILED: task.status expected 'todo' got '${GOT_STATUS}'"; exit 1; }
 
-# Assert task.status == "todo"
-ACTUAL_STATUS="$(printf '%s' "$CREATE_BODY_JSON" | jq -r '.task.status // empty')"
-[ "$ACTUAL_STATUS" = "todo" ] || { echo "ASSERTION_FAILED: task.status expected 'todo' got '${ACTUAL_STATUS}'"; exit 1; }
-echo "STEP: Then — task.status=todo (OK)"
+GOT_USER_ID="$(printf '%s' "$CREATE_HTTP_BODY" | jq -r '.task.userId // empty')"
+[ "$GOT_USER_ID" = "$USER_ID" ] || { echo "ASSERTION_FAILED: task.userId expected '${USER_ID}' got '${GOT_USER_ID}'"; exit 1; }
 
-# Assert task.userId matches the registered user id
-ACTUAL_USER_ID="$(printf '%s' "$CREATE_BODY_JSON" | jq -r '.task.userId // empty')"
-[ "$ACTUAL_USER_ID" = "$USER_ID" ] || { echo "ASSERTION_FAILED: task.userId expected '${USER_ID}' got '${ACTUAL_USER_ID}'"; exit 1; }
-echo "STEP: Then — task.userId matches registered user (OK)"
+GOT_CREATED_AT="$(printf '%s' "$CREATE_HTTP_BODY" | jq -r '.task.createdAt // empty')"
+[ -n "$GOT_CREATED_AT" ] || { echo "ASSERTION_FAILED: task.createdAt is missing"; exit 1; }
+printf '%s' "$GOT_CREATED_AT" | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' || { echo "ASSERTION_FAILED: task.createdAt '${GOT_CREATED_AT}' does not match ISO 8601 pattern"; exit 1; }
 
-# Assert task.createdAt matches ISO 8601 pattern
-ACTUAL_CREATED_AT="$(printf '%s' "$CREATE_BODY_JSON" | jq -r '.task.createdAt // empty')"
-[ -n "$ACTUAL_CREATED_AT" ] || { echo "ASSERTION_FAILED: task.createdAt is missing"; exit 1; }
-printf '%s' "$ACTUAL_CREATED_AT" | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' || { echo "ASSERTION_FAILED: task.createdAt '${ACTUAL_CREATED_AT}' does not match ISO 8601 pattern"; exit 1; }
-echo "STEP: Then — task.createdAt=${ACTUAL_CREATED_AT} is ISO 8601 (OK)"
+GOT_UPDATED_AT="$(printf '%s' "$CREATE_HTTP_BODY" | jq -r '.task.updatedAt // empty')"
+[ -n "$GOT_UPDATED_AT" ] || { echo "ASSERTION_FAILED: task.updatedAt is missing"; exit 1; }
 
-# Assert task.updatedAt is present
-ACTUAL_UPDATED_AT="$(printf '%s' "$CREATE_BODY_JSON" | jq -r '.task.updatedAt // empty')"
-[ -n "$ACTUAL_UPDATED_AT" ] || { echo "ASSERTION_FAILED: task.updatedAt is missing"; exit 1; }
-echo "STEP: Then — task.updatedAt=${ACTUAL_UPDATED_AT} is present (OK)"
+echo "All task field assertions passed."
 
-# ---------------------------------------------------------------------------
-# When — GET /api/tasks and verify created task appears in list
-# ---------------------------------------------------------------------------
-echo "STEP: When — GET ${BASE_URL}/api/tasks to verify task in list"
+# Verify task appears in GET /api/tasks listing
+echo "STEP: Then — GET /api/tasks and confirm task appears in list"
+echo "REQUEST_HEADERS: Cookie: pulse_token=${TOKEN}"
 
-echo "REQUEST_HEADERS: GET ${BASE_URL}/api/tasks  Cookie: pulse_token=<TOKEN>"
-
-LIST_RESPONSE="$(curl -si \
+LIST_RESPONSE="$(curl -s -D - \
   -X GET "${BASE_URL}/api/tasks" \
   -H "Cookie: pulse_token=${TOKEN}")"
 
-echo "RESPONSE (list tasks):"
-echo "${LIST_RESPONSE}"
+echo "LIST_RESPONSE: ${LIST_RESPONSE}"
 
-LIST_CODE="$(printf '%s' "$LIST_RESPONSE" | grep -m1 '^HTTP/' | awk '{print $2}')"
-echo "RESPONSE_STATUS: ${LIST_CODE}"
+LIST_HEADERS="$(printf '%s' "$LIST_RESPONSE" | awk 'BEGIN{RS="\r\n"} /^$/{found=1; next} !found{print}')"
+LIST_HTTP_BODY="$(printf '%s' "$LIST_RESPONSE" | awk 'BEGIN{RS="\r\n"} found{print} /^$/{found=1}')"
 
-# ---------------------------------------------------------------------------
-# Then — assert HTTP 200 and task appears in list with correct fields
-# ---------------------------------------------------------------------------
-echo "STEP: Then — assert HTTP 200 and task in list"
+echo "RESPONSE_HEADERS: ${LIST_HEADERS}"
+echo "RESPONSE_BODY: ${LIST_HTTP_BODY}"
 
-[ "$LIST_CODE" = "200" ] || { echo "ASSERTION_FAILED: expected HTTP 200 for list tasks, got ${LIST_CODE}"; exit 1; }
+LIST_CODE="$(printf '%s' "$LIST_HEADERS" | head -1 | awk '{print $2}')"
+echo "GET /api/tasks HTTP status: ${LIST_CODE}"
 
-LIST_BODY_JSON="$(printf '%s' "$LIST_RESPONSE" | awk 'BEGIN{body=0} /^\r?$/{body=1; next} body{print}')"
-echo "RESPONSE_BODY (list tasks): ${LIST_BODY_JSON}"
+[ "$LIST_CODE" = "200" ] || { echo "ASSERTION_FAILED: GET /api/tasks expected HTTP 200 got ${LIST_CODE}"; exit 1; }
 
-# Assert tasks array contains item with matching id
-MATCH_ID="$(printf '%s' "$LIST_BODY_JSON" | jq -r --arg id "$TASK_ID" '.tasks[] | select(.id == $id) | .id // empty' | head -1)"
-[ "$MATCH_ID" = "$TASK_ID" ] || { echo "ASSERTION_FAILED: task id '${TASK_ID}' not found in GET /api/tasks response"; exit 1; }
-echo "STEP: Then — task id found in list (OK)"
+FOUND_ID="$(printf '%s' "$LIST_HTTP_BODY" | jq -r --arg id "$TASK_ID" '.tasks[] | select(.id == $id) | .id // empty')"
+[ "$FOUND_ID" = "$TASK_ID" ] || { echo "ASSERTION_FAILED: task id '${TASK_ID}' not found in GET /api/tasks response"; exit 1; }
 
-# Assert matching task has correct title
-MATCH_TITLE="$(printf '%s' "$LIST_BODY_JSON" | jq -r --arg id "$TASK_ID" '.tasks[] | select(.id == $id) | .title // empty' | head -1)"
-[ "$MATCH_TITLE" = "$TASK_TITLE" ] || { echo "ASSERTION_FAILED: listed task.title expected '${TASK_TITLE}' got '${MATCH_TITLE}'"; exit 1; }
-echo "STEP: Then — listed task.title matches (OK)"
+FOUND_TITLE="$(printf '%s' "$LIST_HTTP_BODY" | jq -r --arg id "$TASK_ID" '.tasks[] | select(.id == $id) | .title // empty')"
+[ "$FOUND_TITLE" = "$TASK_TITLE" ] || { echo "ASSERTION_FAILED: listed task title expected '${TASK_TITLE}' got '${FOUND_TITLE}'"; exit 1; }
 
-# Assert matching task has status 'todo'
-MATCH_STATUS="$(printf '%s' "$LIST_BODY_JSON" | jq -r --arg id "$TASK_ID" '.tasks[] | select(.id == $id) | .status // empty' | head -1)"
-[ "$MATCH_STATUS" = "todo" ] || { echo "ASSERTION_FAILED: listed task.status expected 'todo' got '${MATCH_STATUS}'"; exit 1; }
-echo "STEP: Then — listed task.status=todo (OK)"
+FOUND_STATUS="$(printf '%s' "$LIST_HTTP_BODY" | jq -r --arg id "$TASK_ID" '.tasks[] | select(.id == $id) | .status // empty')"
+[ "$FOUND_STATUS" = "todo" ] || { echo "ASSERTION_FAILED: listed task status expected 'todo' got '${FOUND_STATUS}'"; exit 1; }
+
+echo "All GET /api/tasks list assertions passed."
 
 # ---------------------------------------------------------------------------
-# Cleanup — delete the created task via DELETE /api/tasks/:id
-# (Plan said reset DATA_FILE via docker exec, but seed-test has no docker CLI
-#  and DATA_FILE has no volume mount; using API delete for cleanup instead.)
+# Cleanup — delete the created task
 # ---------------------------------------------------------------------------
-echo "STEP: Cleanup — DELETE ${BASE_URL}/api/tasks/${TASK_ID}"
+echo "STEP: Cleanup — DELETE /api/tasks/${TASK_ID}"
+echo "REQUEST_HEADERS: Cookie: pulse_token=${TOKEN}"
 
-echo "REQUEST_HEADERS: DELETE ${BASE_URL}/api/tasks/${TASK_ID}  Cookie: pulse_token=<TOKEN>"
-
-DELETE_RESPONSE="$(curl -si \
+DELETE_RESPONSE="$(curl -s -o /dev/null -w '%{http_code}' \
   -X DELETE "${BASE_URL}/api/tasks/${TASK_ID}" \
   -H "Cookie: pulse_token=${TOKEN}")"
 
-echo "RESPONSE (delete task):"
-echo "${DELETE_RESPONSE}"
-
-DELETE_CODE="$(printf '%s' "$DELETE_RESPONSE" | grep -m1 '^HTTP/' | awk '{print $2}')"
-echo "RESPONSE_STATUS (delete): ${DELETE_CODE}"
-[ "$DELETE_CODE" = "204" ] || echo "WARNING: cleanup DELETE returned ${DELETE_CODE} (non-fatal)"
+echo "DELETE HTTP status: ${DELETE_RESPONSE}"
+[ "$DELETE_RESPONSE" = "204" ] || echo "WARNING: cleanup DELETE returned ${DELETE_RESPONSE} (non-fatal)"
 
 echo "CODEVALID_TEST_ASSERTION_OK:create_task_happy_path"
