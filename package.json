@@ -1,0 +1,22 @@
+{
+  "name": "pulse-tasks",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Pulse Tasks — React + Node TypeScript task manager with PostHog analytics",
+  "workspaces": [
+    "apps/api",
+    "apps/web"
+  ],
+  "scripts": {
+    "dev": "concurrently -n api,web -c cyan,magenta \"npm run dev -w @pulse/api\" \"npm run dev -w @pulse/web\"",
+    "build": "npm run build -w @pulse/web && npm run build -w @pulse/api",
+    "start": "npm run start -w @pulse/api",
+    "typecheck": "npm run typecheck -w @pulse/api && npm run typecheck -w @pulse/web"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
